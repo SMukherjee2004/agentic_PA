@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -8,11 +10,23 @@ from .auth import router as auth_router
 from .chat import router as chat_router
 from .rag_routes import router as rag_router
 
-app = FastAPI(title="Agentic Personal Assistant", version="0.2.0")
+
+# ── Lifespan (replaces deprecated @app.on_event) ─────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # startup: create all DB tables
+    Base.metadata.create_all(bind=engine)
+    yield
+    # shutdown: nothing to clean up currently
+
+
+app = FastAPI(
+    title="Agentic Personal Assistant",
+    version="0.2.0",
+    lifespan=lifespan,
+)
 
 # ── Middleware (must be registered before routes) ─────────────────────────────
-# BUG-1 FIX: CORSMiddleware is now added immediately after app creation,
-# before any route or router is included.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -24,13 +38,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-# ── Startup ───────────────────────────────────────────────────────────────────
-# BUG-3 FIX: create_all is called only here (removed duplicate in auth.py).
-@app.on_event("startup")
-def on_startup():
-    Base.metadata.create_all(bind=engine)
 
 
 # ── Health check ──────────────────────────────────────────────────────────────
