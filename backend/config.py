@@ -1,24 +1,62 @@
+"""
+Application settings — loaded from environment variables via pydantic-settings.
+
+All values can be set as environment variables (case-insensitive).
+See .env.example at the project root for a full list with descriptions.
+
+Quick start:
+    export SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
+    export GOOGLE_CLIENT_ID=...
+    export GOOGLE_CLIENT_SECRET=...
+"""
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
-from pydantic import Field
-import os
+
 
 class Settings(BaseSettings):
-    FRONTEND_URL: str = Field(default=os.getenv("FRONTEND_URL", "http://localhost:5173"))
-    BACKEND_URL: str = Field(default=os.getenv("BACKEND_URL", "http://localhost:8000"))
+    # ── Frontend / Backend URLs ───────────────────────────────────────────────
+    FRONTEND_URL: str = "http://localhost:5173"
+    BACKEND_URL: str = "http://localhost:8000"
 
-    # Google OAuth
-    GOOGLE_CLIENT_ID: str = Field(default=os.getenv("GOOGLE_CLIENT_ID", ""))
-    GOOGLE_CLIENT_SECRET: str = Field(default=os.getenv("GOOGLE_CLIENT_SECRET", ""))
-    GOOGLE_REDIRECT_URI: str = Field(default=os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback"))
+    # ── Google OAuth ──────────────────────────────────────────────────────────
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_REDIRECT_URI: str = "http://localhost:8000/auth/google/callback"
 
-    # DB
-    DATABASE_URL: str = Field(default=os.getenv("DATABASE_URL", "sqlite:///db/app.db"))
+    # ── Database ──────────────────────────────────────────────────────────────
+    DATABASE_URL: str = "sqlite:///db/app.db"
 
-    # Security
-    SECRET_KEY: str = Field(default=os.getenv("SECRET_KEY", "dev-secret-key"))
+    # ── Security ──────────────────────────────────────────────────────────────
+    # REQUIRED — no default.  Generate with:
+    #   python -c "import secrets; print(secrets.token_hex(32))"
+    # The application will refuse to start if this is not set.
+    SECRET_KEY: str
 
-    # HF models
-    INTENT_MODEL: str = Field(default=os.getenv("INTENT_MODEL", "facebook/bart-large-mnli"))
-    NER_MODEL: str = Field(default=os.getenv("NER_MODEL", "google/flan-t5-base"))
+    @field_validator("SECRET_KEY")
+    @classmethod
+    def secret_key_must_be_strong(cls, v: str) -> str:
+        known_weak = {"dev-secret-key", "secret", "change-me", "changeme", ""}
+        if v.lower() in known_weak:
+            raise ValueError(
+                "SECRET_KEY is set to a known-weak value. "
+                "Generate a strong key with: "
+                "python -c \"import secrets; print(secrets.token_hex(32))\""
+            )
+        if len(v) < 32:
+            raise ValueError(
+                f"SECRET_KEY is too short ({len(v)} chars). "
+                "Must be at least 32 characters. "
+                "Generate one with: "
+                "python -c \"import secrets; print(secrets.token_hex(32))\""
+            )
+        return v
+
+    # ── Ollama (local LLM) ────────────────────────────────────────────────────
+    OLLAMA_HOST: str = "http://localhost:11434"
+    OLLAMA_MODEL: str = "mistral"
+
+    # ── RAG / ChromaDB ────────────────────────────────────────────────────────
+    CHROMA_PATH: str = "./db/chroma"
+
 
 settings = Settings()

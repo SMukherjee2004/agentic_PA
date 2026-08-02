@@ -1,51 +1,55 @@
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+
 from .db import get_db
+from .dependencies import get_current_user
+from .llm.agent import get_agent
 from .models import ChatLog, UserToken
-from .config import settings
+
 
 router = APIRouter()
 
+
 class ChatRequest(BaseModel):
-    email: str
     message: str
+    history: list[dict] = []  # [{role: "user"|"assistant", content: str}]
+    # NOTE: email is intentionally absent — the caller is identified by the
+    # JWT in the Authorization header, not by a self-reported email string.
+
 
 class ChatResponse(BaseModel):
     reply: str
-    intent: str
-    entities: dict
+    tools_called: list[dict] = []
 
 
 @router.post('/chat', response_model=ChatResponse)
-async def chat(req: ChatRequest, db: Session = Depends(get_db)):
-    # Fetch user tokens
-    token = db.query(UserToken).filter_by(email=req.email).first()
-    if not token:
-        raise HTTPException(status_code=401, detail="User not authenticated. Please login with Google.")
+async def chat(
+    req: ChatRequest,
+    current_user: Annotated[UserToken, Depends(get_current_user)],
+    db: Session = Depends(get_db),
+):
+    """
+    Send a message to the agentic loop.
 
-    # Lazy import to avoid heavy deps at startup
-    from .llm.parser import LLMParser
-    parser = LLMParser()
-    intent, entities = parser.parse(req.message)
+    Requires a valid Bearer JWT in the Authorization header.
+    The authenticated user's Google credentials are looked up server-side —
+    the client never needs to (or can) specify whose account to use.
+    """
+    agent = get_agent(current_user)
+    reply, tools_called = agent.run(req.message, history=req.history)
 
-    reply = "I didn't understand that."
-
-    if intent == 'calendar.create_event':
-        from .google_api.calendar import GoogleCalendar
-        gcal = GoogleCalendar(token)
-        result = gcal.create_event(entities)
-        if result.get('success'):
-            start = result['event']['start']
-            title = result['event'].get('summary', 'Event')
-            reply = f"✅ {title} added for {start}."
-        else:
-            reply = f"❌ Failed to create event: {result.get('error')}"
-    else:
-        reply = f"Intent '{intent}' is recognized but not yet implemented in this demo."
-
-    log = ChatLog(email=req.email, user_message=req.message, assistant_message=reply, intent=intent, entities=str(entities))
+    # Persist to chat log
+    log = ChatLog(
+        email=current_user.email,
+        user_message=req.message,
+        assistant_message=reply,
+        intent=tools_called[0]["tool"] if tools_called else "conversation",
+        entities=str(tools_called),
+    )
     db.add(log)
     db.commit()
 
-    return ChatResponse(reply=reply, intent=intent, entities=entities)
+    return ChatResponse(reply=reply, tools_called=tools_called)

@@ -7,6 +7,7 @@ __pycache__/
 *.so
 
 # Virtual environments
+agentic-pa/
 .venv/
 venv/
 env/

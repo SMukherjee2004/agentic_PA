@@ -6,4 +6,5 @@ RUN npm install --silent
 COPY frontend /app
 RUN npm run build
 EXPOSE 5173
-CMD ["npm", "run", "preview", "--", "--host", "0.0.0.0"]
+# BUG-10 FIX: explicitly pass --port 5173 so vite preview matches the exposed port
+CMD ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "5173"]

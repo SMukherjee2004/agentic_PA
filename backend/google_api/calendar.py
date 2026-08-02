@@ -1,9 +1,13 @@
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import re
+import logging
 from typing import Dict, Any
 from ..models import UserToken
+
+logger = logging.getLogger(__name__)
+
 
 class GoogleCalendar:
     def __init__(self, token: UserToken):
@@ -93,3 +97,26 @@ class GoogleCalendar:
             }
         except Exception as e:
             return {'success': False, 'error': str(e)}
+
+    def list_events(self, max_results: int = 30) -> list:
+        """
+        Fetch upcoming calendar events for RAG indexing.
+        Returns a list of raw event dicts from the Google Calendar API.
+        """
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            result = (
+                self.service.events()
+                .list(
+                    calendarId='primary',
+                    timeMin=now,
+                    maxResults=max_results,
+                    singleEvents=True,
+                    orderBy='startTime',
+                )
+                .execute()
+            )
+            return result.get('items', [])
+        except Exception as exc:
+            logger.warning("list_events failed: %s", exc)
+            return []
