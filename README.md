@@ -32,10 +32,10 @@ All four Google Workspace integrations are fully wired end-to-end:
 
 | Service | Action tool | RAG indexing |
 |---|---|---|
-| **Google Calendar** | `create_calendar_event` — creates event, supports attendees & reminders | ✅ upcoming events synced |
-| **Gmail** | `send_email` — MIME-encoded, sent via Gmail API | ✅ recent inbox synced |
-| **Google Docs** | `create_document` — creates doc and writes content via `batchUpdate` | ✅ recent docs + content synced |
-| **Google Sheets** | `list_sheets` then `append_to_sheet` — two-step agentic flow to avoid ID hallucination | ❌ not indexed (write-only) |
+| **Google Calendar** | `create_calendar_event` — creates event, supports attendees & reminders | upcoming events synced |
+| **Gmail** | `send_email` — MIME-encoded, sent via Gmail API | recent inbox synced |
+| **Google Docs** | `create_document` — creates doc and writes content via `batchUpdate` | recent docs + content synced |
+| **Google Sheets** | `list_sheets` then `append_to_sheet` — two-step agentic flow to avoid ID hallucination | not indexed (write-only) |
 
 The agent uses an iterative ReAct loop: for Sheets, it calls `list_sheets` first to
 discover the user's spreadsheets by name, then calls `append_to_sheet` with the real ID.
