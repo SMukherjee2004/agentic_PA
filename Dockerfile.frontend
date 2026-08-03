@@ -1,10 +1,18 @@
 # Frontend Dockerfile
 FROM node:20-alpine
 WORKDIR /app
+
 COPY frontend/package.json /app/package.json
 RUN npm install --silent
+
+# Declare build arg so docker-compose can pass VITE_BACKEND_URL at build time.
+# Vite bakes VITE_* variables into the bundle during 'npm run build' —
+# they must be available here, not at container runtime.
+ARG VITE_BACKEND_URL=http://localhost:8000
+ENV VITE_BACKEND_URL=${VITE_BACKEND_URL}
+
 COPY frontend /app
 RUN npm run build
+
 EXPOSE 5173
-# BUG-10 FIX: explicitly pass --port 5173 so vite preview matches the exposed port
 CMD ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "5173"]

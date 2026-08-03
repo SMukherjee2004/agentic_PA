@@ -1,4 +1,3 @@
-version: '3.9'
 services:
 
   # ── Local LLM (Ollama) ──────────────────────────────────────────────────────
@@ -8,6 +7,12 @@ services:
       - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     # Uncomment the lines below if you have an NVIDIA GPU:
     # deploy:
     #   resources:
@@ -23,29 +28,33 @@ services:
       context: .
       dockerfile: Dockerfile.backend
     environment:
-      - FRONTEND_URL=http://localhost:5173
-      - BACKEND_URL=http://localhost:8000
+      - SECRET_KEY=${SECRET_KEY}                              # Required — generate with: python -c "import secrets; print(secrets.token_hex(32))"
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
+      - BACKEND_URL=${BACKEND_URL:-http://localhost:8000}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
-      - GOOGLE_REDIRECT_URI=http://localhost:8000/auth/google/callback
+      - GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI:-http://localhost:8000/auth/google/callback}
       - DATABASE_URL=sqlite:///db/app.db
       - OLLAMA_HOST=http://ollama:11434
-      - OLLAMA_MODEL=mistral
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-mistral}
       - CHROMA_PATH=/app/db/chroma
     volumes:
       - ./db:/app/db
     ports:
       - "8000:8000"
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
 
   # ── React Frontend ──────────────────────────────────────────────────────────
   frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
-    environment:
-      - VITE_BACKEND_URL=http://localhost:8000
+      args:
+        # VITE_ vars must be passed as build ARGs — Vite bakes them at build time,
+        # not runtime. Setting them only in 'environment:' has no effect on the build.
+        - VITE_BACKEND_URL=${BACKEND_URL:-http://localhost:8000}
     ports:
       - "5173:5173"
     depends_on:
