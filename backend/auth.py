@@ -13,7 +13,20 @@ from .models import UserToken
 from .dependencies import create_access_token
 import os
 
+# Allow OAuth over HTTP for local development (Google permits localhost as an exception).
+os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
+# Don't raise when Google grants a subset of the requested scopes.
+# This happens when some APIs aren't yet enabled in the Google Cloud project.
+os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+
 router = APIRouter()
+
+# PKCE bridge: maps OAuth state → code_verifier.
+# Newer versions of requests-oauthlib (2.x) auto-generate a PKCE code_challenge
+# in authorization_url() and store the verifier on the OAuth2Session object.
+# Since google_callback creates a fresh Flow (stateless server), we must
+# persist the verifier here so we can pass it to fetch_token().
+_pkce_store: dict[str, str] = {}
 
 # BUG-3 FIX: Removed Base.metadata.create_all() from here.
 # DB initialisation is done exclusively in app.py's on_startup hook.
@@ -31,8 +44,9 @@ SCOPES = [
 
 
 def get_flow():
-    return Flow(
-        client_type='web',
+    # Flow.from_client_config() is the documented class method for building a
+    # Flow from a config dict. Flow.__init__() does NOT accept 'scopes' directly.
+    return Flow.from_client_config(
         client_config={
             'web': {
                 'client_id': settings.GOOGLE_CLIENT_ID,
@@ -60,17 +74,31 @@ async def google_login():
         include_granted_scopes='true',
         prompt='consent',
     )
+    # Extract the PKCE code_verifier if requests-oauthlib auto-generated one.
+    # Check all known storage locations across library versions.
+    code_verifier = (
+        getattr(flow.oauth2session, '_code_verifier', None)
+        or getattr(getattr(flow.oauth2session, '_client', None), 'code_verifier', None)
+        or getattr(flow, 'code_verifier', None)
+    )
+    if code_verifier:
+        _pkce_store[state] = code_verifier
     return JSONResponse({"auth_url": auth_url, "state": state})
 
 
 @router.get('/google/callback')
 async def google_callback(request: Request, db: Session = Depends(get_db)):
     code = request.query_params.get('code')
+    state = request.query_params.get('state')
     if not code:
         raise HTTPException(status_code=400, detail='Missing code')
 
+    # Recover the PKCE code_verifier for this state (if one was generated at login).
+    # pop() cleans it up so stale entries don't accumulate.
+    code_verifier = _pkce_store.pop(state, None)
+
     flow = get_flow()
-    flow.fetch_token(code=code)
+    flow.fetch_token(code=code, code_verifier=code_verifier)
     credentials = flow.credentials
 
     # Get user email
