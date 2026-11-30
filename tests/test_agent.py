@@ -123,7 +123,7 @@ def test_agent_run_no_tool_call(monkeypatch):
 
 
 def test_agent_run_with_tool_call(monkeypatch):
-    """When Ollama returns a tool_call, agent executes it then gets final response."""
+    """A model-requested Google write must stop at a proposal."""
     token = _make_token()
     agent = Agent(token)
 
@@ -143,16 +143,11 @@ def test_agent_run_with_tool_call(monkeypatch):
     monkeypatch.setattr(agent._client, "chat", fake_chat)
     monkeypatch.setattr("backend.llm.agent.rag_search", lambda *a, **kw: [])
 
-    # Mock the actual Google API call
-    mock_cal = MagicMock()
-    mock_cal.create_event.return_value = {
-        "success": True,
-        "event": {"summary": "Meeting", "start": "2025-07-06T15:00:00", "htmlLink": "http://x"},
-    }
-    monkeypatch.setattr("backend.llm.agent.GoogleCalendar", lambda tok: mock_cal)
-
+    execute = MagicMock()
+    monkeypatch.setattr(agent, "_execute_tool", execute)
     reply, tools = agent.run("Schedule a meeting tomorrow at 3pm")
-    assert "Done" in reply
+    assert "Review" in reply
+    execute.assert_not_called()
     assert len(tools) == 1
     assert tools[0]["tool"] == "create_calendar_event"
 
@@ -168,6 +163,7 @@ def test_agent_run_ollama_unreachable(monkeypatch):
     monkeypatch.setattr(agent._client, "chat", fake_chat)
     monkeypatch.setattr("backend.llm.agent.rag_search", lambda *a, **kw: [])
 
-    reply, tools = agent.run("Hello")
-    assert "Ollama" in reply
-    assert tools == []
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as error:
+        agent.run("Hello")
+    assert error.value.status_code == 503

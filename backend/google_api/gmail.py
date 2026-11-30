@@ -1,7 +1,7 @@
 from email.mime.text import MIMEText
 import base64
 import logging
-from google.oauth2.credentials import Credentials
+from .credentials import credentials_for
 from googleapiclient.discovery import build
 from ..models import UserToken
 
@@ -10,14 +10,7 @@ logger = logging.getLogger(__name__)
 
 class GoogleGmail:
     def __init__(self, token: UserToken):
-        creds = Credentials(
-            token=token.access_token,
-            refresh_token=token.refresh_token,
-            token_uri=token.token_uri,
-            client_id=token.client_id,
-            client_secret=token.client_secret,
-            scopes=token.scopes.split() if token.scopes else None,
-        )
+        creds = credentials_for(token)
         self.service = build('gmail', 'v1', credentials=creds)
 
     def send_email(self, to: str, subject: str, body: str):
@@ -66,9 +59,8 @@ class GoogleGmail:
                         'snippet': msg.get('snippet', ''),
                     })
                 except Exception as inner_exc:
-                    logger.debug("Skipping message %s: %s", stub['id'], inner_exc)
+                    raise RuntimeError("Could not read an inbox message") from inner_exc
             return messages
         except Exception as exc:
-            logger.warning("list_messages failed: %s", exc)
-            return []
+            raise RuntimeError("Inbox sync failed") from exc
 

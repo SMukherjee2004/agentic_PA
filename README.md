@@ -20,7 +20,7 @@ User message
 [Tool dispatcher]  (up to 5 agentic iterations)
     ├─ create_calendar_event  → Google Calendar API
     ├─ send_email             → Gmail API
-    ├─ create_document        → Google Docs API
+    ├─ create_document        → Drive API (Google Docs format)
     ├─ list_sheets            → Drive API  (discovers spreadsheet IDs)
     ├─ append_to_sheet        → Google Sheets API
     └─ search_my_data         → ChromaDB semantic search
@@ -34,7 +34,7 @@ All four Google Workspace integrations are fully wired end-to-end:
 |---|---|---|
 | **Google Calendar** | `create_calendar_event` — creates event, supports attendees & reminders | upcoming events synced |
 | **Gmail** | `send_email` — MIME-encoded, sent via Gmail API | recent inbox synced |
-| **Google Docs** | `create_document` — creates doc and writes content via `batchUpdate` | recent docs + content synced |
+| **Google Docs** | `create_document` — uploads the title and text together through Drive | recent docs + content synced |
 | **Google Sheets** | `list_sheets` then `append_to_sheet` — two-step agentic flow to avoid ID hallucination | not indexed (write-only) |
 
 The agent uses an iterative ReAct loop: for Sheets, it calls `list_sheets` first to
@@ -42,14 +42,14 @@ discover the user's spreadsheets by name, then calls `append_to_sheet` with the 
 
 ## Features
 
-- **Google OAuth 2.0** — tokens stored in SQLite, scoped to Calendar, Gmail, Docs, Drive, Sheets
-- **JWT authentication** — issued at OAuth callback, validated on every API call (`python-jose`)
-- **Agentic loop** — up to 5 iterations; LLM decides which tools to call, executes them, reasons over results
+- **Google OAuth 2.0** — tokens encrypted in SQLite, scoped to Calendar, Gmail, Docs, Drive, Sheets
+- **Browser sessions** — revocable 12-hour HttpOnly cookies issued after browser-bound OAuth with PKCE
+- **Agentic loop** — up to 5 iterations; LLM decides which tools to call, runs read tools and proposes Google writes for explicit confirmation
 - **RAG pipeline** — syncs live Google data into a per-user ChromaDB collection; injected as context on every turn
-- **Multi-turn conversation** — last 6 turns of history sent to the LLM on every request
+- **Multi-turn conversation** — last 6 messages of history sent to the LLM on every request
 - **React + Tailwind UI** — live typing indicator, collapsible tool-call trace per message
 - **Dockerized** — one `docker compose up --build` runs Ollama + FastAPI backend + React frontend
-- **22 automated tests** — agent loop, tool dispatch, auth boundaries, route integration, DB persistence
+- **Offline regression tests** cover authentication, tool dispatch, request handling, and sync failures.
 
 ## Prerequisites
 
@@ -70,7 +70,7 @@ cp .env.example .env
 
 | Variable | Description |
 |---|---|
-| `SECRET_KEY` | JWT signing key — generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
+| `SECRET_KEY` | Persistent encryption key — generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
 | `GOOGLE_CLIENT_ID` | From Google Cloud Console → APIs & Services → Credentials |
 | `GOOGLE_CLIENT_SECRET` | From Google Cloud Console → APIs & Services → Credentials |
 
@@ -82,14 +82,22 @@ cp .env.example .env
 docker compose up --build
 ```
 
-- Backend: `http://localhost:8000` (health check: `GET /health`)
+- Backend: `http://localhost:8000` (liveness: `GET /health`, readiness: `GET /ready`)
 - Frontend: `http://localhost:5173`
 
 Ollama runs as a sidecar container. On first start, pull your model:
 
 ```bash
-docker exec -it <ollama-container-id> ollama pull mistral
+docker compose exec ollama ollama pull mistral
 ```
+
+## Existing installations
+
+Keep a protected copy of the database and its existing `SECRET_KEY` before upgrading. Startup encrypts existing Google access and refresh tokens and removes duplicated client secrets. The key is required to read encrypted records. Existing backups and historical chat logs can still contain plaintext. New chats are not logged. Existing users must sign in again. Serve the frontend and backend on the same site for cookie authentication, using HTTPS outside localhost.
+
+Sign-in now requests the Google Drive `drive.file` scope so the application can create a document with its text in a single upload.
+
+Google writes show their complete arguments before confirmation. Proposals expire after 15 minutes. Confirming the same proposal twice submits it to Google at most once. If the server loses contact during a write, inspect the Google account before creating a new proposal.
 
 ## Local Development
 
@@ -101,7 +109,7 @@ uvicorn backend.app:app --reload
 
 **Frontend:**
 ```bash
-cd frontend && npm install && npm run dev
+cd frontend && npm ci && npm run dev
 ```
 
 ## Google Cloud Setup
@@ -116,12 +124,12 @@ cd frontend && npm install && npm run dev
 ## Testing
 
 ```bash
-pytest -q
+python -m pytest -q
 ```
 
-22 tests covering: JWT auth boundaries, chat route (response shape, tool surfacing,
-history forwarding, DB persistence), RAG index/status routes, OAuth flow, and the
-full agentic tool-dispatch + Calendar wrapper.
+For browser regressions, run `npm ci`, `npx playwright install chromium`, and `npm test` in `frontend`.
+
+Tests create disposable SQLite and Chroma directories. Google and Ollama are mocked.
 
 ## Notes
 

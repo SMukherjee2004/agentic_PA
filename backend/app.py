@@ -1,8 +1,11 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+import httpx
+from sqlalchemy import text
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
+from .security import migrate_credentials
 from .config import settings
 from .db import Base, engine
 from . import models  # ensure models are registered with Base
@@ -16,6 +19,7 @@ from .rag_routes import router as rag_router
 async def lifespan(app: FastAPI):
     # startup: create all DB tables
     Base.metadata.create_all(bind=engine)
+    migrate_credentials(engine)
     yield
     # shutdown: nothing to clean up currently
 
@@ -29,11 +33,7 @@ app = FastAPI(
 # ── Middleware (must be registered before routes) ─────────────────────────────
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        settings.FRONTEND_URL,
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=[settings.FRONTEND_URL],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -44,6 +44,23 @@ app.add_middleware(
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    if not settings.GOOGLE_CLIENT_ID or not settings.GOOGLE_CLIENT_SECRET:
+        raise HTTPException(503, "Google credentials missing")
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        response = httpx.get(settings.OLLAMA_HOST.rstrip("/") + "/api/tags", timeout=3)
+        response.raise_for_status()
+        names = {item["name"] for item in response.json()["models"]}
+    except Exception:
+        raise HTTPException(503, "Database or Ollama unavailable")
+    if not names.intersection({settings.OLLAMA_MODEL, settings.OLLAMA_MODEL + ":latest"}):
+        raise HTTPException(503, "Configured model unavailable")
+    return {"status": "ready"}
 
 
 # ── Routers ───────────────────────────────────────────────────────────────────

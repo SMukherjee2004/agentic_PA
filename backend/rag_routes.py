@@ -1,67 +1,91 @@
-"""
-RAG API routes.
-
-POST /rag/index  — triggers a background re-sync of the user's Google data into ChromaDB
-GET  /rag/status — returns the current indexing status for the authenticated user
-
-Both endpoints require a valid Bearer JWT in the Authorization header.
-The user's identity is derived from the token — never from a request body field.
-"""
+from datetime import timedelta
 import logging
-from typing import Annotated
+from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .db import get_db
+from .db import get_db, SessionLocal
 from .dependencies import get_current_user
-from .models import UserToken
+from .models import SearchIndex, UserToken
+from .rag.indexer import _collection_name, index_user_data as build_index
+from .rag.shared import get_chroma_client
+from .security import utcnow
 
-logger = logging.getLogger(__name__)
 router = APIRouter()
-
-# In-memory status tracker: email -> "idle" | "indexing" | "done" | "error:<msg>"
-_status: dict[str, str] = {}
+logger = logging.getLogger(__name__)
 
 
 @router.post("/rag/index")
-async def index_user_data(
+def index_user_data(
     background_tasks: BackgroundTasks,
-    current_user: Annotated[UserToken, Depends(get_current_user)],
+    current_user: UserToken = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """
-    Kick off a background RAG indexing job for the authenticated user.
-
-    Idempotent: if indexing is already in progress for this user, returns
-    immediately with status "indexing".
-    """
-    if _status.get(current_user.email) == "indexing":
-        return {"status": "indexing", "message": "Indexing already in progress."}
-
-    _status[current_user.email] = "indexing"
-    background_tasks.add_task(_run_indexing, current_user, current_user.email)
-    return {"status": "indexing", "message": "Indexing started in background."}
+    email = current_user.email
+    if db.get(SearchIndex, email) is None:
+        db.add(SearchIndex(email=email))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+    job = uuid4().hex
+    claimed = (
+        db.query(SearchIndex)
+        .filter_by(email=email)
+        .filter(or_(SearchIndex.job.is_(None), SearchIndex.expires <= utcnow()))
+        .update(
+            {"job": job, "status": "indexing", "expires": utcnow() + timedelta(minutes=30)},
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    if claimed:
+        background_tasks.add_task(_run_indexing, email, job)
+    return {"status": "indexing"}
 
 
 @router.get("/rag/status")
-async def get_status(
-    current_user: Annotated[UserToken, Depends(get_current_user)],
-):
-    """Poll indexing status for the authenticated user."""
-    status = _status.get(current_user.email, "idle")
-    return {"status": status}
+def get_status(current_user: UserToken = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = db.get(SearchIndex, current_user.email)
+    if row and row.job and row.expires <= utcnow():
+        return {"status": "error"}
+    return {"status": row.status if row else "idle"}
 
 
-def _run_indexing(token: UserToken, email: str) -> None:
-    """Background task: index user data and update _status."""
+def discard(name):
+    from chromadb.errors import NotFoundError
+
     try:
-        from .rag.indexer import index_user_data
-        result = index_user_data(token)
-        _status[email] = "done"
-        logger.info(
-            "RAG indexing complete for %s: %d documents (%s)",
-            email, result["indexed"], result["sources"],
-        )
-    except Exception as exc:
-        _status[email] = f"error:{exc}"
-        logger.error("RAG indexing failed for %s: %s", email, exc)
+        get_chroma_client().delete_collection(name)
+    except NotFoundError:
+        pass
+    except Exception:
+        logger.warning("Could not retire search collection")
+
+
+def _run_indexing(email, job):
+    name = "index_" + job
+    with SessionLocal() as db:
+        rows = db.query(SearchIndex).filter_by(email=email, job=job)
+        row = rows.first()
+        if row is None:
+            return
+        old = row.collection or _collection_name(email)
+        try:
+            user = db.query(UserToken).filter_by(email=email).one()
+            build_index(user, name)
+            published = rows.update(
+                {"collection": name, "status": "done", "job": None, "expires": None}
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            rows.update({"status": "error", "job": None, "expires": None})
+            db.commit()
+            discard(name)
+            logger.warning("Search sync failed")
+            return
+        discard(old if published else name)

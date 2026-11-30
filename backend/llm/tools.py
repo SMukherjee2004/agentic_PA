@@ -6,6 +6,8 @@ models like mistral, llama3.1, llama3.2, and qwen2.5.
 """
 
 TOOLS: list[dict] = [
+    {"type": "function", "function": {"name": "list_tabs", "description": "Get exact tab names before appending a row.",
+     "parameters": {"type": "object", "properties": {"spreadsheet_id": {"type": "string"}}, "required": ["spreadsheet_id"]}}},
     {
         "type": "function",
         "function": {
@@ -32,6 +34,7 @@ TOOLS: list[dict] = [
                         "type": "string",
                         "description": "Time for the event, e.g. '3pm', '15:00', '9:30am'.",
                     },
+                    "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
                     "description": {
                         "type": "string",
                         "description": "Optional notes or description for the event.",

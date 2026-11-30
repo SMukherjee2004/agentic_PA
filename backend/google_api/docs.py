@@ -1,5 +1,7 @@
+from io import BytesIO
+from googleapiclient.http import MediaIoBaseUpload
 import logging
-from google.oauth2.credentials import Credentials
+from .credentials import credentials_for
 from googleapiclient.discovery import build
 from typing import Dict, Any
 from ..models import UserToken
@@ -9,33 +11,20 @@ logger = logging.getLogger(__name__)
 
 class GoogleDocs:
     def __init__(self, token: UserToken):
-        creds = Credentials(
-            token=token.access_token,
-            refresh_token=token.refresh_token,
-            token_uri=token.token_uri,
-            client_id=token.client_id,
-            client_secret=token.client_secret,
-            scopes=token.scopes.split() if token.scopes else None,
-        )
+        creds = credentials_for(token)
         self.service = build('docs', 'v1', credentials=creds)
         # Drive API for listing docs
         self._drive = build('drive', 'v3', credentials=creds)
 
     def create_doc(self, name: str, content: str):
+        media = MediaIoBaseUpload(BytesIO(content.encode("utf-8")), mimetype="text/plain") if content else None
         try:
-            doc = self.service.documents().create(body={"title": name}).execute()
-            doc_id = doc.get("documentId")
-            if content:
-                requests = [{
-                    'insertText': {
-                        'location': {'index': 1},
-                        'text': content
-                    }
-                }]
-                self.service.documents().batchUpdate(documentId=doc_id, body={'requests': requests}).execute()
-            return {"success": True, "documentId": doc_id}
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+            result = self._drive.files().create(
+                body={"name": name, "mimeType": "application/vnd.google-apps.document"},
+                media_body=media, fields="id").execute()
+            return {"success": True, "documentId": result["id"]}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
 
     def list_docs(self, max_results: int = 20) -> list[dict]:
         """
@@ -48,7 +37,7 @@ class GoogleDocs:
             result = (
                 self._drive.files()
                 .list(
-                    q="mimeType='application/vnd.google-apps.document'",
+                    q="mimeType='application/vnd.google-apps.document' and trashed=false",
                     pageSize=max_results,
                     orderBy="modifiedTime desc",
                     fields="files(id, name, modifiedTime)",
@@ -66,23 +55,28 @@ class GoogleDocs:
                 }
                 # Fetch document content
                 try:
-                    doc = self.service.documents().get(documentId=f["id"]).execute()
-                    content_parts = []
-                    for elem in doc.get("body", {}).get("content", []):
-                        para = elem.get("paragraph")
-                        if para:
-                            for pe in para.get("elements", []):
-                                txt = pe.get("textRun", {}).get("content", "")
-                                if txt.strip():
-                                    content_parts.append(txt)
-                    doc_entry["content"] = "".join(content_parts)[:800]
+                    doc = self.service.documents().get(documentId=f["id"], includeTabsContent=True).execute()
+                    doc_entry["content"] = "".join(_text_runs(doc.get("tabs") or doc.get("body", {})))
                 except Exception as inner_exc:
-                    logger.debug("Could not fetch doc content %s: %s", f["id"], inner_exc)
+                    raise RuntimeError("Could not read a document") from inner_exc
 
                 docs_out.append(doc_entry)
 
         except Exception as exc:
-            logger.warning("list_docs failed: %s", exc)
+            raise RuntimeError("Document sync failed") from exc
 
         return docs_out
+
+
+
+def _text_runs(node):
+    if isinstance(node, dict):
+        if "textRun" in node:
+            yield node["textRun"].get("content", "")
+        else:
+            for child in node.values():
+                yield from _text_runs(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from _text_runs(child)
 

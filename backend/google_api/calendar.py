@@ -1,6 +1,7 @@
-from google.oauth2.credentials import Credentials
+from .credentials import credentials_for
 from googleapiclient.discovery import build
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import re
 import logging
 from typing import Dict, Any
@@ -11,77 +12,70 @@ logger = logging.getLogger(__name__)
 
 class GoogleCalendar:
     def __init__(self, token: UserToken):
-        creds = Credentials(
-            token=token.access_token,
-            refresh_token=token.refresh_token,
-            token_uri=token.token_uri,
-            client_id=token.client_id,
-            client_secret=token.client_secret,
-            scopes=token.scopes.split() if token.scopes else None,
-        )
+        creds = credentials_for(token)
         self.service = build('calendar', 'v3', credentials=creds)
 
-    def _normalize_date(self, date_str: str | None) -> str:
-        if not date_str:
-            return datetime.utcnow().date().isoformat()
-        s = date_str.strip().lower()
-        if s == 'tomorrow':
-            return (datetime.utcnow() + timedelta(days=1)).date().isoformat()
-        if s == 'today':
-            return datetime.utcnow().date().isoformat()
-        # already ISO
-        return s
-
-    def _normalize_time(self, time_str: str | None) -> str:
-        if not time_str:
-            return '09:00:00'
-        s = str(time_str).strip().lower()
-        # Handle formats like '7 pm', '7:00 pm', '07:00', '07:00:00'
-        m = re.match(r'^(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)?$', s)
-        if m:
-            hour = int(m.group(1))
-            minute = int(m.group(2) or 0)
-            second = int(m.group(3) or 0)
-            ampm = m.group(4)
-            if ampm == 'pm' and hour < 12:
-                hour += 12
-            if ampm == 'am' and hour == 12:
-                hour = 0
-            return f"{hour:02d}:{minute:02d}:{second:02d}"
-        return s if len(s) == 8 else '09:00:00'
+    @staticmethod
+    def normalize_event(entities):
+        data = dict(entities)
+        zone = ZoneInfo(data.get("timezone", "UTC"))
+        today = datetime.now(zone).date()
+        date = str(data.get("date", "")).strip().lower()
+        weekdays = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+        if date in {"today", "tomorrow"}:
+            date = (today + timedelta(days=int(date == "tomorrow"))).isoformat()
+        elif date.removeprefix("next ") in weekdays:
+            days = (weekdays.index(date.removeprefix("next ")) - today.weekday()) % 7
+            date = (today + timedelta(days=days or 7)).isoformat()
+        time = str(data.get("time", "")).strip().lower()
+        time = {"noon": "12:00", "midnight": "00:00"}.get(time, time)
+        match = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)?", time)
+        if not match:
+            raise ValueError("Specify a valid event time")
+        hour, minute, second, period = match.groups()
+        hour = int(hour)
+        if period:
+            if not 1 <= hour <= 12:
+                raise ValueError("Invalid 12-hour time")
+            hour = hour % 12 + 12 * (period == "pm")
+        start = datetime.fromisoformat(f"{date}T{hour:02}:{minute or '00'}:{second or '00'}")
+        if start.replace(tzinfo=zone, fold=0).utcoffset() != start.replace(tzinfo=zone, fold=1).utcoffset():
+            raise ValueError("Choose a time outside the daylight-saving clock change")
+        if data.get("reminder_minutes") is not None:
+            minutes = int(data["reminder_minutes"])
+            if not 0 <= minutes <= 40320:
+                raise ValueError("Reminder must be between 0 and 40320 minutes")
+            data["reminder_minutes"] = minutes
+        duration = int(data.get("duration_minutes", 60))
+        if not 1 <= duration <= 10080 or not data.get("title"):
+            raise ValueError("Specify a title and duration between 1 and 10080 minutes")
+        data.update(date=start.date().isoformat(), time=start.time().isoformat(),
+                    timezone=zone.key, duration_minutes=duration)
+        return data
 
     def create_event(self, entities: Dict[str, Any]):
         try:
-            title = entities.get('title') or 'New Event'
-            date = entities.get('date')  # expect YYYY-MM-DD or natural like 'tomorrow'
-            time = entities.get('time')  # expect HH:MM or natural
-            description = entities.get('description')
-            attendees = entities.get('attendees') or []
-            reminder_minutes = entities.get('reminder_minutes')
-
-            start_date = self._normalize_date(date)
-            norm_time = self._normalize_time(time)
-            start_dt = datetime.fromisoformat(f"{start_date}T{norm_time}")
-            end_dt = start_dt + timedelta(hours=1)
-
+            data = self.normalize_event(entities)
+            title = data["title"]
+            description = data.get("description")
+            attendees = data.get("attendees", [])
+            reminder_minutes = data.get("reminder_minutes")
+            zone = ZoneInfo(data["timezone"])
+            start_dt = datetime.fromisoformat(f"{data['date']}T{data['time']}").replace(tzinfo=zone)
+            end_dt = (start_dt.astimezone(timezone.utc) + timedelta(minutes=data["duration_minutes"])).astimezone(zone)
             event_body = {
                 'summary': title,
                 'description': description,
-                'start': {'dateTime': start_dt.isoformat(), 'timeZone': 'UTC'},
-                'end': {'dateTime': end_dt.isoformat(), 'timeZone': 'UTC'},
+                'start': {'dateTime': start_dt.isoformat(), 'timeZone': zone.key},
+                'end': {'dateTime': end_dt.isoformat(), 'timeZone': zone.key},
             }
             if attendees:
                 event_body['attendees'] = [{'email': a} for a in attendees if isinstance(a, str)]
 
-            if reminder_minutes:
-                try:
-                    mins = int(reminder_minutes)
-                    event_body['reminders'] = {
-                        'useDefault': False,
-                        'overrides': [{'method': 'popup', 'minutes': mins}]
-                    }
-                except Exception:
-                    pass
+            if reminder_minutes is not None:
+                event_body["reminders"] = {"useDefault": False, "overrides": [
+                    {"method": "popup", "minutes": reminder_minutes}
+                ]}
 
             created = self.service.events().insert(calendarId='primary', body=event_body).execute()
             # normalize for reply
@@ -118,5 +112,4 @@ class GoogleCalendar:
             )
             return result.get('items', [])
         except Exception as exc:
-            logger.warning("list_events failed: %s", exc)
-            return []
+            raise RuntimeError("Calendar sync failed") from exc
