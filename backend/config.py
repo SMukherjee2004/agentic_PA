@@ -9,11 +9,15 @@ Quick start:
     export GOOGLE_CLIENT_ID=...
     export GOOGLE_CLIENT_SECRET=...
 """
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings
+from urllib.parse import urlsplit
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
     # ── Frontend / Backend URLs ───────────────────────────────────────────────
     FRONTEND_URL: str = "http://localhost:5173"
     BACKEND_URL: str = "http://localhost:8000"
@@ -22,6 +26,16 @@ class Settings(BaseSettings):
     GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLIENT_SECRET: str = ""
     GOOGLE_REDIRECT_URI: str = "http://localhost:8000/auth/google/callback"
+
+    @field_validator("GOOGLE_REDIRECT_URI", "FRONTEND_URL")
+    @classmethod
+    def secure_browser_url(cls, value):
+        url = urlsplit(value)
+        if not url.hostname or url.scheme not in {"https", "http"}:
+            raise ValueError("Provide an absolute HTTP(S) URL")
+        if url.scheme == "http" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("HTTPS is required outside loopback")
+        return value.rstrip("/")
 
     # ── Database ──────────────────────────────────────────────────────────────
     DATABASE_URL: str = "sqlite:///db/app.db"

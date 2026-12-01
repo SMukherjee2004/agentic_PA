@@ -1,52 +1,37 @@
-"""
-RAG Retriever — semantic search over a user's ChromaDB collection.
+from chromadb.errors import NotFoundError
 
-Embeds the query with the same model used during indexing (all-MiniLM-L6-v2)
-and returns the top-k most relevant text snippets.
-"""
-import hashlib
-import logging
-
-from ..config import settings
+from ..db import SessionLocal
+from ..models import SearchIndex
+from .indexer import _collection_name
 from .shared import get_chroma_client, get_embed_model
 
-logger = logging.getLogger(__name__)
-
-
-def _collection_name(email: str) -> str:
-    safe = hashlib.md5(email.encode()).hexdigest()
-    return f"user_{safe}"
-
-
-# ── Public API ────────────────────────────────────────────────────────────────
 
 def search(email: str, query: str, top_k: int = 5) -> list[str]:
-    """
-    Perform a semantic search over the user's indexed Google data.
-
-    Returns a list of up to `top_k` relevant text snippets.
-    Returns an empty list if the collection hasn't been created yet
-    (user hasn't synced) or if an error occurs.
-    """
-    try:
-        client = get_chroma_client()
-        col_name = _collection_name(email)
-        collection = client.get_collection(col_name)
-
-        total = collection.count()
-        if total == 0:
-            return []
-
-        embed_model = get_embed_model()
-        query_embedding = embed_model.encode([query], show_progress_bar=False).tolist()[0]
-
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=min(top_k, total),
-            include=["documents", "metadatas"],
-        )
-        return results.get("documents", [[]])[0]
-
-    except Exception as exc:
-        logger.debug("RAG search skipped for %s: %s", email, exc)
-        return []
+    client = get_chroma_client()
+    for attempt in range(2):
+        with SessionLocal() as db:
+            row = db.get(SearchIndex, email)
+            active = row.collection if row else None
+        try:
+            collection = client.get_collection(active or _collection_name(email))
+            count = collection.count()
+            if not count:
+                return []
+            vector = get_embed_model().encode([query], show_progress_bar=False).tolist()
+            result = collection.query(
+                query_embeddings=vector,
+                n_results=min(count, top_k),
+                include=["documents", "distances", "metadatas"],
+            )
+            cosine = (collection.metadata or {}).get("hnsw:space") == "cosine"
+            return [
+                f"{metadata.get('date', '')} {document}".strip()
+                for document, distance, metadata in zip(
+                    result["documents"][0], result["distances"][0], result["metadatas"][0]
+                )
+                if distance <= (0.72 if cosine else 1.44)
+            ]
+        except NotFoundError:
+            if attempt and active:
+                raise
+    return []

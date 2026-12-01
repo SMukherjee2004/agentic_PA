@@ -1,45 +1,32 @@
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import RedirectResponse
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-from google.oauth2.credentials import Credentials
+import json
+import secrets
+from cryptography.fernet import InvalidToken
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from oauthlib.oauth2 import OAuth2Error
+from requests import RequestException
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import get_db
-from .models import UserToken
-from .dependencies import create_access_token
-import os
-
-# Allow OAuth over HTTP for local development (Google permits localhost as an exception).
-os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")
-# Don't raise when Google grants a subset of the requested scopes.
-# This happens when some APIs aren't yet enabled in the Google Cloud project.
-os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+from .dependencies import get_current_user, session_id
+from .models import BrowserSession, UserToken
+from .security import cipher, new_session
 
 router = APIRouter()
-
-# PKCE bridge: maps OAuth state → code_verifier.
-# Newer versions of requests-oauthlib (2.x) auto-generate a PKCE code_challenge
-# in authorization_url() and store the verifier on the OAuth2Session object.
-# Since google_callback creates a fresh Flow (stateless server), we must
-# persist the verifier here so we can pass it to fetch_token().
-_pkce_store: dict[str, str] = {}
-
-# BUG-3 FIX: Removed Base.metadata.create_all() from here.
-# DB initialisation is done exclusively in app.py's on_startup hook.
-
 SCOPES = [
-    'https://www.googleapis.com/auth/userinfo.email',
-    'https://www.googleapis.com/auth/userinfo.profile',
-    'openid',
-    'https://www.googleapis.com/auth/calendar',
-    'https://www.googleapis.com/auth/spreadsheets',
-    'https://www.googleapis.com/auth/documents',
-    'https://www.googleapis.com/auth/drive.readonly',  # needed by list_docs
-    'https://www.googleapis.com/auth/gmail.modify',
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "openid",
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/documents",
+    "https://www.googleapis.com/auth/drive.file",  # create documents with their content in one request
+    "https://www.googleapis.com/auth/drive.readonly",  # needed by list_docs
+    "https://www.googleapis.com/auth/gmail.modify",
 ]
 
 
@@ -48,12 +35,12 @@ def get_flow():
     # Flow from a config dict. Flow.__init__() does NOT accept 'scopes' directly.
     return Flow.from_client_config(
         client_config={
-            'web': {
-                'client_id': settings.GOOGLE_CLIENT_ID,
-                'client_secret': settings.GOOGLE_CLIENT_SECRET,
-                'redirect_uris': [settings.GOOGLE_REDIRECT_URI],
-                'auth_uri': 'https://accounts.google.com/o/oauth2/auth',
-                'token_uri': 'https://oauth2.googleapis.com/token',
+            "web": {
+                "client_id": settings.GOOGLE_CLIENT_ID,
+                "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                "redirect_uris": [settings.GOOGLE_REDIRECT_URI],
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
             }
         },
         scopes=SCOPES,
@@ -61,77 +48,88 @@ def get_flow():
     )
 
 
-@router.get('/google')
-async def google_login_alias():
-    return await google_login()
-
-
-@router.get('/google/login')
-async def google_login():
+@router.get("/google")
+@router.get("/google/login")
+def google_login():
+    if not settings.GOOGLE_CLIENT_ID or not settings.GOOGLE_CLIENT_SECRET:
+        raise HTTPException(503, "Google login is not configured")
     flow = get_flow()
-    auth_url, state = flow.authorization_url(
-        access_type='offline',
-        include_granted_scopes='true',
-        prompt='consent',
+    url, state = flow.authorization_url(access_type="offline", prompt="consent")
+    envelope = cipher().encrypt(json.dumps([state, flow.code_verifier]).encode()).decode()
+    response = JSONResponse(
+        {"auth_url": url, "state": state}, headers={"Cache-Control": "no-store"}
     )
-    # Extract the PKCE code_verifier if requests-oauthlib auto-generated one.
-    # Check all known storage locations across library versions.
-    code_verifier = (
-        getattr(flow.oauth2session, '_code_verifier', None)
-        or getattr(getattr(flow.oauth2session, '_client', None), 'code_verifier', None)
-        or getattr(flow, 'code_verifier', None)
+    response.set_cookie(
+        "pa_login",
+        envelope,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+        secure=settings.GOOGLE_REDIRECT_URI.startswith("https:"),
+        path="/auth/google/callback",
     )
-    if code_verifier:
-        _pkce_store[state] = code_verifier
-    return JSONResponse({"auth_url": auth_url, "state": state})
+    return response
 
 
-@router.get('/google/callback')
-async def google_callback(request: Request, db: Session = Depends(get_db)):
-    code = request.query_params.get('code')
-    state = request.query_params.get('state')
-    if not code:
-        raise HTTPException(status_code=400, detail='Missing code')
-
-    # Recover the PKCE code_verifier for this state (if one was generated at login).
-    # pop() cleans it up so stale entries don't accumulate.
-    code_verifier = _pkce_store.pop(state, None)
-
-    flow = get_flow()
-    flow.fetch_token(code=code, code_verifier=code_verifier)
-    credentials = flow.credentials
-
-    # Get user email
-    oauth2 = build('oauth2', 'v2', credentials=credentials)
-    user_info = oauth2.userinfo().get().execute()
-    email = user_info.get('email')
-
-    # BUG-7 FIX: Store credentials.expiry alongside the other token fields.
-    token = db.query(UserToken).filter_by(email=email).first()
-    if not token:
-        token = UserToken(
-            email=email,
-            access_token=credentials.token,
-            refresh_token=credentials.refresh_token,
-            token_uri=credentials.token_uri,
-            client_id=credentials.client_id,
-            client_secret=credentials.client_secret,
-            scopes=' '.join(credentials.scopes) if credentials.scopes else None,
-            expiry=credentials.expiry,  # BUG-7 FIX
+@router.get("/google/callback")
+def google_callback(request: Request, db: Session = Depends(get_db)):
+    try:
+        state, verifier = json.loads(
+            cipher().decrypt(request.cookies.get("pa_login", "").encode(), ttl=600)
         )
+    except (InvalidToken, ValueError):
+        raise HTTPException(400, "Login expired. Start sign-in again.")
+    if not secrets.compare_digest(state, request.query_params.get("state", "")) or not verifier:
+        raise HTTPException(400, "Invalid login state")
+    code = request.query_params.get("code")
+    if not code:
+        raise HTTPException(400, "Google login was not completed")
+    flow = get_flow()
+    try:
+        flow.fetch_token(code=code, code_verifier=verifier)
+        credentials = flow.credentials
+        profile = build("oauth2", "v2", credentials=credentials).userinfo().get().execute()
+    except (OAuth2Error, Warning):
+        raise HTTPException(
+            400, "Google authorization expired or required permissions were declined"
+        )
+    except (RequestException, HttpError):
+        raise HTTPException(502, "Google sign-in is temporarily unavailable")
+    email = profile.get("email")
+    if not email or not profile.get("verified_email"):
+        raise HTTPException(403, "Verified Google email required")
+    token = db.query(UserToken).filter_by(email=email).first()
+    if token is None:
+        token = UserToken(email=email)
         db.add(token)
-    else:
-        token.access_token = credentials.token
-        token.refresh_token = credentials.refresh_token or token.refresh_token
-        token.token_uri = credentials.token_uri
-        token.client_id = credentials.client_id
-        token.client_secret = credentials.client_secret
-        token.scopes = ' '.join(credentials.scopes) if credentials.scopes else token.scopes
-        token.expiry = credentials.expiry  # BUG-7 FIX
-    db.commit()
+    token.access_token = credentials.token
+    token.refresh_token = credentials.refresh_token or token.refresh_token
+    token.expiry = credentials.expiry
+    token.client_id = credentials.client_id
+    token.token_uri = credentials.token_uri
+    token.scopes = " ".join(credentials.granted_scopes or credentials.scopes or [])
+    response = RedirectResponse(settings.FRONTEND_URL, headers={"Cache-Control": "no-store"})
+    response.set_cookie(
+        "pa_session",
+        new_session(db, email),
+        max_age=43200,
+        httponly=True,
+        secure=settings.GOOGLE_REDIRECT_URI.startswith("https:"),
+        samesite="lax",
+    )
+    response.delete_cookie("pa_login", path="/auth/google/callback")
+    return response
 
-    # Issue a signed JWT — the frontend stores this and sends it as a Bearer token.
-    # We no longer expose the raw email in the redirect URL.
-    access_token = create_access_token(email)
-    redirect = f"{settings.FRONTEND_URL}/?token={access_token}"
-    return RedirectResponse(url=redirect)
+
+@router.get("/me")
+def me(user: UserToken = Depends(get_current_user)):
+    return JSONResponse({"email": user.email}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/logout")
+def logout(session: str = Depends(session_id), db: Session = Depends(get_db)):
+    db.query(BrowserSession).filter_by(id=session).delete()
+    db.commit()
+    response = JSONResponse({"signed_out": True})
+    response.delete_cookie("pa_session")
+    return response

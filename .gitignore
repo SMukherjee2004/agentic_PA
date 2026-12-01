@@ -68,3 +68,11 @@ run-backend.bat
 
 # ---- Local Python environment folder in repo ----
 agentic_pa/
+
+!.env.example
+db/chroma/
+
+frontend/test-results/
+frontend/playwright-report/
+
+and sessions, preserve search data, and add regression tests

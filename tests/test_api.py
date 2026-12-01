@@ -9,8 +9,7 @@ Coverage:
   - GET  /rag/status — authenticated, idle state
   - POST /rag/index  — authenticated, starts background job, idempotent while running
 
-All tests requiring authentication use a session-scoped UserToken seeded into the
-test database and generate JWTs via the same create_access_token() used in production.
+Authenticated tests seed a user and issue a revocable session in the disposable database.
 Google API and Ollama calls are mocked so tests run offline and deterministically.
 """
 import pytest
@@ -19,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import app
 from backend.db import SessionLocal
-from backend.dependencies import create_access_token
+from backend.security import new_session
 from backend.models import ChatLog, UserToken
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -61,8 +60,9 @@ def test_user():
 
 @pytest.fixture(scope="session")
 def auth_headers(test_user):
-    """Return an Authorization header containing a valid JWT for the test user."""
-    token = create_access_token(test_user.email)
+    """Return an Authorization header containing a valid session token for the test user."""
+    with SessionLocal() as db:
+        token = new_session(db, test_user.email)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -83,7 +83,7 @@ def test_chat_requires_auth():
 
 
 def test_chat_rejects_invalid_token():
-    """POST /chat with a malformed JWT must return 401."""
+    """POST /chat with a malformed session token must return 401."""
     r = client.post(
         "/chat",
         json={"message": "hello"},
@@ -114,6 +114,7 @@ def test_google_login_returns_auth_url():
     The OAuth flow is mocked so this test runs without real Google credentials.
     """
     mock_flow = MagicMock()
+    mock_flow.code_verifier = "test-verifier"
     mock_flow.authorization_url.return_value = (
         "https://accounts.google.com/o/oauth2/auth?client_id=test&scope=email",
         "csrf-state-token-abc123",
@@ -194,8 +195,8 @@ def test_chat_forwards_history_to_agent(auth_headers):
     mock_agent.run.assert_called_once_with("Reschedule it to 4pm", history=history)
 
 
-def test_chat_persists_message_to_db(auth_headers):
-    """Each chat request must create exactly one new ChatLog row."""
+def test_chat_does_not_retain_transcript(auth_headers):
+    """Chat requests must not store private transcript text."""
     db = SessionLocal()
     count_before = db.query(ChatLog).filter_by(email=_TEST_EMAIL).count()
     db.close()
@@ -214,17 +215,9 @@ def test_chat_persists_message_to_db(auth_headers):
 
     db = SessionLocal()
     count_after = db.query(ChatLog).filter_by(email=_TEST_EMAIL).count()
-    last_log = (
-        db.query(ChatLog)
-        .filter_by(email=_TEST_EMAIL)
-        .order_by(ChatLog.id.desc())
-        .first()
-    )
     db.close()
 
-    assert count_after == count_before + 1
-    assert last_log.user_message == "Save this to the DB"
-    assert last_log.assistant_message == "Persisted reply."
+    assert count_after == count_before
 
 
 # ── GET /rag/status (authenticated) ───────────────────────────────────────────
@@ -263,8 +256,12 @@ def test_rag_index_is_idempotent_while_running(auth_headers):
     return 'indexing' immediately without starting a second job.
     """
     # Ensure status is already 'indexing' by importing and setting directly
-    import backend.rag_routes as rag_routes
-    rag_routes._status[_TEST_EMAIL] = "indexing"
+    from backend.models import SearchIndex
+    from backend.security import utcnow
+    from datetime import timedelta
+    with SessionLocal.begin() as db:
+        db.merge(SearchIndex(email=_TEST_EMAIL, job="existing", status="indexing",
+                             expires=utcnow() + timedelta(minutes=10)))
 
     with patch("backend.rag_routes._run_indexing") as mock_indexer:
         r = client.post("/rag/index", headers=auth_headers)
@@ -273,3 +270,141 @@ def test_rag_index_is_idempotent_while_running(auth_headers):
     assert r.json()["status"] == "indexing"
     # Must NOT start a second job when one is already running
     mock_indexer.assert_not_called()
+
+
+def test_oauth_callback_session_and_logout():
+    from backend.config import settings
+    from sqlalchemy import text
+
+    flow = MagicMock()
+    flow.code_verifier = "private-verifier"
+    flow.authorization_url.return_value = ("https://accounts.google.com/example", "known-state")
+    flow.credentials.token = "sensitive-access"
+    flow.credentials.refresh_token = "sensitive-refresh"
+    flow.credentials.client_id = "test-client-id"
+    flow.credentials.token_uri = "https://oauth2.googleapis.com/token"
+    flow.credentials.granted_scopes = ["openid"]
+    flow.credentials.expiry = None
+    profile = {"email": "callback@example.com", "verified_email": True}
+    url = "/auth/google/callback?code=test-code&state=known-state"
+    browser = TestClient(app)
+    with patch("backend.auth.get_flow", return_value=flow), patch("backend.auth.build") as google:
+        google.return_value.userinfo.return_value.get.return_value.execute.return_value = profile
+        assert browser.get(url).status_code == 400
+        browser.get("/auth/google/login")
+        assert browser.get(url.replace("known-state", "different")).status_code == 400
+        assert TestClient(app).get(url).status_code == 400
+        flow.fetch_token.assert_not_called()
+        response = browser.get(url, follow_redirects=False)
+        assert response.headers["location"] == settings.FRONTEND_URL
+        assert "HttpOnly" in response.headers["set-cookie"]
+        flow.fetch_token.assert_called_once_with(code="test-code", code_verifier="private-verifier")
+        assert browser.get(url).status_code == 400
+    bearer = browser.cookies.get("pa_session")
+    assert browser.get("/auth/me").json()["email"] == profile["email"]
+    assert browser.post("/auth/logout", headers={"Origin": "https://another.example"}).status_code == 403
+    assert browser.post("/auth/logout", headers={"Origin": settings.FRONTEND_URL}).status_code == 200
+    assert browser.get("/auth/me", headers={"Authorization": "Bearer " + bearer}).status_code == 401
+    with SessionLocal() as db:
+        stored = db.execute(text("SELECT access_token,refresh_token,client_secret FROM user_tokens WHERE email=:email"),
+                            {"email": profile["email"]}).one()
+        assert stored.access_token.startswith("enc:v1:")
+        assert stored.refresh_token.startswith("enc:v1:")
+        assert stored.client_secret is None
+
+
+def test_credential_migration_preserves_legacy_tokens():
+    from sqlalchemy import text
+    from backend.db import engine
+    from backend.security import migrate_credentials
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO user_tokens(email,access_token,refresh_token,client_secret) "
+                          "VALUES('legacy@example.com','old-access','old-refresh','old-secret')"))
+    migrate_credentials(engine)
+    migrate_credentials(engine)
+    with SessionLocal() as db:
+        row = db.query(UserToken).filter_by(email="legacy@example.com").one()
+        assert (row.access_token, row.refresh_token, row.client_secret) == ("old-access", "old-refresh", None)
+
+
+def test_confirm_replay_ownership_and_payload(auth_headers):
+    from backend.security import new_session
+    with SessionLocal.begin() as db:
+        db.add(UserToken(email="other@example.com", access_token="other"))
+    with SessionLocal() as db:
+        other = {"Authorization": "Bearer " + new_session(db, "other@example.com")}
+    args = {"to": "chosen@example.com", "subject": "Test", "body": "Original"}
+    with patch("backend.chat.get_agent") as factory:
+        agent = factory.return_value
+        agent.run.return_value = ("Review", [{"tool":"send_email", "args":args, "result":"Pending"}])
+        reply = client.post("/chat", headers=auth_headers, json={"message":"Draft a message"}).json()
+        url = "/actions/" + reply["tools_called"][0]["action_id"] + "/confirm"
+        agent._execute_tool.assert_not_called()
+        assert client.post(url, headers=other).status_code == 404
+        agent._execute_tool.return_value = "Sent"
+        first = client.post(url, headers=auth_headers, json={"to":"different@example.com"})
+        assert first.json() == {"result":"Sent"}
+        assert client.post(url, headers=auth_headers).json() == first.json()
+        agent._execute_tool.assert_called_once_with("send_email", args)
+
+
+@pytest.mark.parametrize("history", [
+    [{"role":"system","content":"extra role"}],
+    [{"role":"user","content":"x"}] * 7,
+    [{"role":"assistant","content":"x", "tool_calls":[]}],
+])
+def test_chat_rejects_invalid_history(auth_headers, history):
+    assert client.post("/chat", headers=auth_headers, json={"message":"hi","history":history}).status_code == 422
+
+
+def test_failed_sync_preserves_published_collection(test_user):
+    from backend.models import SearchIndex
+    from backend.rag_routes import _run_indexing
+    with SessionLocal.begin() as db:
+        db.merge(SearchIndex(email=test_user.email, collection="previous-good", job="job", status="indexing"))
+    with patch("backend.rag_routes.build_index", side_effect=RuntimeError("source offline")), \
+         patch("backend.rag_routes.discard") as discard:
+        _run_indexing(test_user.email, "job")
+    with SessionLocal() as db:
+        row = db.get(SearchIndex, test_user.email)
+        assert (row.collection, row.status, row.job) == ("previous-good", "error", None)
+    discard.assert_called_once_with("index_job")
+
+
+
+def test_concurrent_confirm_dispatches_once(auth_headers):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered = Event()
+    release = Event()
+
+    def send_once(*args):
+        entered.set()
+        assert release.wait(10)
+        return "Sent once"
+
+    with patch("backend.chat.get_agent") as factory:
+        agent = factory.return_value
+        agent.run.return_value = ("Review", [{"tool":"send_email", "args":{}, "result":"Pending"}])
+        agent._execute_tool.side_effect = send_once
+        proposal = client.post("/chat", headers=auth_headers, json={"message":"prepare"}).json()
+        url = "/actions/" + proposal["tools_called"][0]["action_id"] + "/confirm"
+        with ThreadPoolExecutor() as pool:
+            first = pool.submit(client.post, url, headers=auth_headers)
+            try:
+                assert entered.wait(10)
+                assert client.post(url, headers=auth_headers).status_code == 409
+            finally:
+                release.set()
+            assert first.result().json() == {"result":"Sent once"}
+        agent._execute_tool.assert_called_once()
+
+
+def test_readiness_requires_configured_model():
+    from backend.config import settings
+    with patch("backend.app.httpx.get") as fetch:
+        fetch.return_value.json.return_value = {"models":[]}
+        assert client.get("/ready").status_code == 503
+        fetch.return_value.json.return_value = {"models":[{"name":settings.OLLAMA_MODEL + ":latest"}]}
+        assert client.get("/ready").status_code == 200

@@ -1,43 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000'
-const TOKEN_KEY = 'ag_pa_token'
-
-// ── JWT helpers (client-side only — no verification, just reading the payload) ─
-
-function decodeJwtEmail(token) {
-  try {
-    // JWT is three base64url segments: header.payload.signature
-    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))
-    return payload.sub ?? ''
-  } catch {
-    return ''
+async function api(path, options = {}) {
+  const response = await fetch(BACKEND + path, { credentials: 'include', ...options,
+    headers: { 'Content-Type': 'application/json', ...options.headers } })
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    const error = new Error(typeof data.detail === 'string' ? data.detail : 'Request failed')
+    error.status = response.status
+    throw error
   }
-}
-
-function loadToken() {
-  return localStorage.getItem(TOKEN_KEY) ?? ''
-}
-
-function saveToken(token) {
-  localStorage.setItem(TOKEN_KEY, token)
-}
-
-function clearToken() {
-  localStorage.removeItem(TOKEN_KEY)
-}
-
-// ── Authenticated fetch helper ──────────────────────────────────────────────
-
-function authFetch(url, options = {}, token) {
-  return fetch(url, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers ?? {}),
-      Authorization: `Bearer ${token}`,
-    },
-  })
+  return data
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
@@ -68,7 +41,7 @@ function ToolCallList({ tools }) {
   )
 }
 
-function ChatBubble({ from, text, tools }) {
+function ChatBubble({ from, text, tools, confirm }) {
   const isUser = from === 'user'
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'} mb-3`}>
@@ -86,6 +59,10 @@ function ChatBubble({ from, text, tools }) {
       >
         <p className="whitespace-pre-wrap leading-relaxed">{text}</p>
         {!isUser && <ToolCallList tools={tools} />}
+        {tools?.filter(t => t.action_id).map(t => <div key={t.action_id} className="mt-2">
+          <strong>{t.tool}</strong><pre className="whitespace-pre-wrap break-all">{JSON.stringify(t.args, null, 2)}</pre>
+          <button disabled={t.submitted} onClick={() => confirm(t.action_id)} className="underline">Confirm action</button>
+        </div>)}
       </div>
       {isUser && (
         <div className="w-7 h-7 rounded-full bg-slate-500 flex items-center justify-center text-xs font-bold text-white ml-2 mt-1 shrink-0">
@@ -132,20 +109,18 @@ const SYNC_COLORS = {
 // ── Main App ──────────────────────────────────────────────────────────────────
 
 export default function App() {
-  // JWT is the source of truth for authentication state
-  const [token, setToken] = useState(() => loadToken())
-  // email is derived from the JWT payload — never from user input
-  const [email, setEmail] = useState(() => decodeJwtEmail(loadToken()))
-
-  const [messages, setMessages] = useState([
+  const [email, setEmail] = useState('')
+  const [notice, setNotice] = useState('')
+  const firstMessages = [
     {
       from: 'assistant',
-      text: "Hi! I'm your AI personal assistant powered by Ollama + Mistral.\n\n" +
+      text: "Hi! I'm your AI personal assistant powered by Ollama.\n\n" +
         "Once you've logged in with Google, click 'Sync My Data' so I can learn about your emails, calendar, and docs. Then ask me anything!\n\n" +
         "Examples:\n• 'Schedule a meeting with Alice tomorrow at 3pm'\n• 'What emails did I get from Bob this week?'\n• 'Send an email to alice@example.com about the project update'",
       tools: [],
     },
-  ])
+  ]
+  const [messages, setMessages] = useState(firstMessages)
   const [input, setInput] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [syncStatus, setSyncStatus] = useState('idle')
@@ -153,120 +128,104 @@ export default function App() {
   const [history, setHistory] = useState([])
   const bottomRef = useRef(null)
   const inputRef = useRef(null)
-  const pollRef = useRef(null)
+  const generation = useRef(0)
+  const reset = () => {
+    generation.current++
+    setEmail('')
+    setMessages(firstMessages)
+    setHistory([])
+    setInput('')
+    setIsLoading(false)
+    setSyncStatus('idle')
+  }
 
-  // After Google OAuth redirect, the backend returns ?token=<jwt>
-  // We store it in localStorage and clean the URL immediately.
+  const failure = (error) => {
+    if (error.status === 401) reset()
+    setNotice(error.message)
+  }
+
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
-    const t = params.get('token')
-    if (t) {
-      saveToken(t)
-      setToken(t)
-      setEmail(decodeJwtEmail(t))
-      // Remove the token from the browser URL bar — no sensitive data in history
-      window.history.replaceState({}, '', '/')
-    }
+    localStorage.removeItem('ag_pa_token')
+    let active = true
+    api('/auth/me').then(data => { if (active) setEmail(data.email) })
+      .catch(err => { if (active && err.status !== 401) setNotice(err.message) })
+    return () => { active = false }
   }, [])
 
-  // Auto-scroll to latest message
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, isLoading])
 
-  // Poll sync status while indexing — now authenticated via JWT
   useEffect(() => {
-    if (syncStatus === 'indexing') {
-      pollRef.current = setInterval(async () => {
-        try {
-          const res = await authFetch(`${BACKEND}/rag/status`, { method: 'GET' }, token)
-          const data = await res.json()
-          if (data.status !== 'indexing') {
-            setSyncStatus(data.status.startsWith('error') ? 'error' : data.status)
-            clearInterval(pollRef.current)
-          }
-        } catch {
-          // network hiccup — keep polling
-        }
-      }, 1500)
+    if (!email) return
+    let active = true
+    let timer
+    const poll = async () => {
+      try {
+        const data = await api('/rag/status')
+        if (!active) return
+        setSyncStatus(data.status.startsWith('error') ? 'error' : data.status)
+        if (data.status === 'indexing') timer = setTimeout(poll, 1500)
+      } catch (err) {
+        if (active) { setSyncStatus('error'); failure(err) }
+      }
     }
-    return () => clearInterval(pollRef.current)
-  }, [syncStatus, token])
+    poll()
+    return () => { active = false; clearTimeout(timer) }
+  }, [email, syncStatus === 'indexing'])
 
   const login = async () => {
-    const res = await fetch(`${BACKEND}/auth/google/login`)
-    const data = await res.json()
-    window.location.href = data.auth_url
+    try {
+      const data = await api('/auth/google/login')
+      window.location.assign(data.auth_url)
+    } catch (err) { failure(err) }
   }
 
-  const logout = () => {
-    clearToken()
-    setToken('')
-    setEmail('')
-    setHistory([])
-    setSyncStatus('idle')
+  const logout = async () => {
+    try {
+      await api('/auth/logout', {method: 'POST'})
+      reset()
+      setNotice('')
+    } catch (err) { failure(err) }
   }
 
   const sync = async () => {
-    if (!token || syncStatus === 'indexing') return
-    setSyncStatus('indexing')
+    const current = generation.current
     try {
-      // No body needed — user identity comes from the JWT header
-      await authFetch(`${BACKEND}/rag/index`, { method: 'POST' }, token)
-    } catch {
-      setSyncStatus('error')
-    }
+      await api('/rag/index', {method: 'POST'})
+      if (current === generation.current) setSyncStatus('indexing')
+    } catch (err) { if (current === generation.current) failure(err) }
+  }
+
+  const confirm = async id => {
+    const current = generation.current
+    try {
+      const data = await api('/actions/' + id + '/confirm', {method: 'POST'})
+      if (current !== generation.current) return
+      setMessages(previous => [...previous.map(message => ({ ...message,
+        tools: message.tools?.map(tool => tool.action_id === id ? {...tool, submitted:true, result:data.result} : tool)
+      })), {from:'assistant', text:data.result}])
+      setHistory(h => [...h, {role:'assistant', content:data.result.slice(0,32000)}].slice(-6))
+    } catch (err) { if (current === generation.current) failure(err) }
   }
 
   const send = async () => {
     const text = input.trim()
-    if (!text || isLoading) return
-
-    const userMsg = { from: 'user', text, tools: [] }
-    setMessages(m => [...m, userMsg])
+    if (!email || !text || isLoading) return
+    const current = generation.current
+    setNotice('')
+    setMessages(m => [...m, {from:'user', text}])
     setInput('')
     setIsLoading(true)
-
-    const newHistory = [...history, { role: 'user', content: text }]
-
     try {
-      // email is NOT in the body — the server reads it from the Authorization header
-      const res = await authFetch(
-        `${BACKEND}/chat`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ message: text, history }),
-        },
-        token,
-      )
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: 'Server error' }))
-        // If the server returns 401, the JWT has expired — force re-login
-        if (res.status === 401) {
-          logout()
-          throw new Error('Session expired. Please log in again.')
-        }
-        throw new Error(err.detail || 'Server error')
-      }
-
-      const data = await res.json()
-      const assistantMsg = { from: 'assistant', text: data.reply, tools: data.tools_called || [] }
-      setMessages(m => [...m, assistantMsg])
-
-      setHistory([
-        ...newHistory,
-        { role: 'assistant', content: data.reply },
-      ])
-    } catch (err) {
-      setMessages(m => [
-        ...m,
-        { from: 'assistant', text: `⚠️ ${err.message || 'Error contacting server.'}`, tools: [] },
-      ])
-    } finally {
-      setIsLoading(false)
-      inputRef.current?.focus()
-    }
+      const data = await api('/chat', {method:'POST', body:JSON.stringify({
+        message:text, history, timezone:Intl.DateTimeFormat().resolvedOptions().timeZone
+      })})
+      if (current !== generation.current) return
+      setMessages(m => [...m, {from:'assistant', text:data.reply, tools:data.tools_called}])
+      setHistory(h => [...h, {role:'user', content:text}, {role:'assistant', content:data.reply.slice(0,32000)}].slice(-6))
+    } catch (err) { if (current === generation.current) failure(err) }
+    finally { if (current === generation.current) setIsLoading(false) }
   }
 
   const handleKeyDown = e => {
@@ -276,7 +235,7 @@ export default function App() {
     }
   }
 
-  const isLoggedIn = Boolean(token && email)
+  const isLoggedIn = Boolean(email)
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 flex flex-col font-sans">
@@ -289,7 +248,7 @@ export default function App() {
           </div>
           <div>
             <h1 className="text-white font-semibold text-sm leading-none">Agentic Assistant</h1>
-            <p className="text-white/40 text-xs mt-0.5">Ollama · Mistral · RAG</p>
+            <p className="text-white/40 text-xs mt-0.5">Ollama · Google Workspace</p>
           </div>
         </div>
 
@@ -327,11 +286,12 @@ export default function App() {
         </div>
       </header>
 
+      {notice && <p role="alert" className="px-6 py-2 text-white">{notice}</p>}
       {/* Chat area */}
       <main className="flex-1 container mx-auto max-w-3xl px-4 py-4 flex flex-col overflow-hidden">
         <div className="flex-1 overflow-y-auto pr-1 space-y-0" style={{ maxHeight: 'calc(100vh - 180px)' }}>
           {messages.map((m, i) => (
-            <ChatBubble key={i} from={m.from} text={m.text} tools={m.tools} />
+            <ChatBubble key={i} confirm={confirm} from={m.from} text={m.text} tools={m.tools} />
           ))}
           {isLoading && <TypingIndicator />}
           <div ref={bottomRef} />
@@ -343,6 +303,7 @@ export default function App() {
             <textarea
               ref={inputRef}
               id="chat-input"
+              maxLength={16000}
               rows={1}
               value={input}
               onChange={e => setInput(e.target.value)}
